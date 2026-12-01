@@ -770,6 +770,7 @@ list(APPEND uevr_SOURCES
 	"src/Mods.hpp"
 	"src/WindowFilter.hpp"
 	"src/hooks/D3D11Hook.hpp"
+	"src/hooks/D3D12RehookGuard.hpp"
 	"src/hooks/D3D12Hook.hpp"
 	"src/hooks/DInputHook.hpp"
 	"src/hooks/WindowsMessageHook.hpp"
