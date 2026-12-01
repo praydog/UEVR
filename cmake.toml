@@ -60,8 +60,8 @@ git = "https://github.com/cursey/kananlib"
 tag = "49fdf2d3b1db350e370beacb607d5721bc2911ad"
 
 [fetch-content.safetyhook]
-git = "https://github.com/praydog/safetyhook"
-tag = "b62c7356f3e364209a2ae14489550156d7b58b8b"
+git = "https://github.com/cursey/safetyhook"
+tag = "f44cc070a8340f2f26649553c49533475417304d"
 cmake-before="""
 set(SAFETYHOOK_FETCH_ZYDIS ON)
 """
