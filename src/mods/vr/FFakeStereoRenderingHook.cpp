@@ -17,6 +17,7 @@
 
 #include <sdk/EngineModule.hpp>
 #include <sdk/UEngine.hpp>
+#include "CutBlack.hpp"
 #include <sdk/UGameEngine.hpp>
 #include <sdk/CVar.hpp>
 #include <sdk/Slate.hpp>
@@ -3466,6 +3467,12 @@ void FFakeStereoRenderingHook::begin_render_viewfamily(ISceneViewExtension* exte
     auto runtime = vr->get_runtime();
     runtime->internal_frame_count = frame_count;
     runtime->on_pre_render_game_thread(frame_count);
+
+    if (cutblack::active() && cutblack::state().get_mode() != cutblack::Mode::Off) {
+        auto& cb = cutblack::state();
+        const bool cut = cb.pending_cut.exchange(false, std::memory_order_acq_rel);
+        cb.ring.record(frame_count, cut);
+    }
 
     // This is a HACKHACKHACK to get splitscreen working on around 4.20 to 4.27 something
     // This is completely borked on UE5

@@ -95,6 +95,46 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
 
     const auto frame_count = vr->m_render_frame_count;
 
+    uint32_t cb_frame = 0;
+    bool cb_gsel = false;
+    bool cb_gsel_draw = false;
+    uint32_t cb_gsel_cap = 0;
+
+    if (cutblack::active()) {
+        ++m_cutblack_presents;
+        cutblack_drain();
+
+        if (m_cutblack_epoch != cutblack::state().swapchain_epoch.load()) {
+            cutblack_reset("swapchain epoch");
+        }
+
+        auto& cb = cutblack::state();
+        const auto mode = cb.get_mode();
+
+        if (mode != cutblack::Mode::Off) {
+            cb_frame = (uint32_t)vr->m_frame_count;
+            cb_gsel = true;
+            cb_gsel_draw = mode == cutblack::Mode::Gsel;
+            cb_gsel_cap = cb_gsel_draw ? (uint32_t)cb.gsel_cap.load() : 0u;
+
+            const bool armed = cutblack::gate_armed(cutblack::now_us(), cb.gate_last_gt_us.load(std::memory_order_acquire),
+                cb.gate_last_nonplayer_us.load(std::memory_order_acquire), cb.gsel_gate_s.load());
+
+            if ((int)armed != m_cutblack_gate_last) {
+                m_cutblack_gate_last = (int)armed;
+                spdlog::info("[CutBlack] gate armed={} f={} p={} gate_s={}", armed ? 1 : 0, cb_frame, m_cutblack_presents, cb.gsel_gate_s.load());
+            }
+
+            if (armed) {
+                cb.gate_armed_presents.fetch_add(1);
+            } else {
+                cb.gate_closed_presents.fetch_add(1);
+                cb_gsel = false;
+                cb_gsel_draw = false;
+            }
+        }
+    }
+
     if (m_game_tex.texture.Get() == nullptr && backbuffer.Get() == real_backbuffer.Get()) {
         spdlog::info("[VR] Setting up game texture as copy of backbuffer");
         
@@ -550,8 +590,98 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 }
             } else {
                 // Copy over the entire double wide instead
+                bool cb_ready = false;
+                bool cb_recorded = false;
+                bool cb_allow = false;
+                ID3D12Resource* cb_target = nullptr;
+                cutblack_gpu::FrameParams cb_params{};
+
+                const bool cb_chained = m_cutblack_was_on && m_cutblack_prev_present + 1 == m_cutblack_presents;
+                ID3D12Resource* const cb_prev = cb_chained ? m_cutblack_prev : nullptr;
+                const bool cb_resumed = cb_gsel && !cb_chained;
+                m_cutblack_prev = nullptr;
+                m_cutblack_was_on = false;
+
+                if (cb_resumed && m_cutblack_gsel.ready()) {
+                    m_cutblack_gsel.request_state_reset();
+                    m_cutblack_hold_run = 0;
+                }
+
+                if (!cb_chained) {
+                    m_cutblack_last_real_f = -1;
+                }
+
+                if (cb_gsel && m_scene_capture_tex.texture.Get() == nullptr) {
+                    const auto bb_desc = backbuffer->GetDesc();
+                    float vb[2][4]{};
+                    for (int i = 0; i < 2; ++i) {
+                        for (int k = 0; k < 4; ++k) {
+                            vb[i][k] = runtime->view_bounds[i][k];
+                        }
+                    }
+                    cutblack_gpu::eye_rects((uint32_t)bb_desc.Width, bb_desc.Height, vb, cb_params.eye);
+                    cb_params.frame = (uint32_t)m_cutblack_presents;
+                    m_cutblack_f[m_cutblack_presents % m_cutblack_f.size()] = cb_frame;
+                    cb_params.cap = cb_gsel_cap;
+                    cb_allow = cb_gsel_draw && cb_prev != nullptr;
+
+                    auto& cbs = cutblack::state();
+                    const bool want_sync = cb_allow && cbs.gsel_sync.load() != 0 &&
+                        (cbs.ring.cut_at(cb_frame) || cbs.ring.cut_at(cb_frame + 1) || cbs.ring.cut_at(cb_frame + 2));
+                    int sync_result = -1;
+                    cb_ready = cutblack_detect(device, backbuffer.Get(), cb_params, cb_allow, want_sync, &sync_result);
+
+                    if (want_sync && cb_ready && sync_result == 1) {
+                        vr->m_openxr->cutblack_pose_frame = cutblack::pose_frame_for(m_cutblack_last_real_f, cb_frame, (uint32_t)runtimes::OpenXR::QUEUE_SIZE);
+                    } else {
+                        m_cutblack_last_real_f = cb_frame;
+                    }
+                }
+
+                if (cb_gsel && !cb_ready) {
+                    cutblack::state().gsel_skipped.fetch_add(1);
+                }
+
+                auto cb_after_copy = [&](d3d12::CommandContext& commands, ID3D12Resource* render_target) {
+                    cb_target = render_target;
+                    if (!cb_ready || render_target == nullptr) {
+                        return;
+                    }
+                    std::scoped_lock _{commands.mtx};
+                    if (m_cutblack_gsel.record_hold_and_probe(commands.cmd_list.Get(), render_target, cb_allow ? cb_prev : nullptr,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET, cb_params, cb_gsel_draw)) {
+                        commands.has_commands = true;
+                        cb_recorded = true;
+                    } else {
+                        cutblack::state().gsel_skipped.fetch_add(1);
+                    }
+                };
+
+                auto cb_finish = [&]() {
+                    if (!cb_gsel) {
+                        return;
+                    }
+                    if (cb_recorded) {
+                        m_cutblack_gsel.mark_submitted(g_framework->get_d3d12_hook()->get_command_queue());
+                    }
+                    m_cutblack_prev = cb_target;
+                    m_cutblack_was_on = cb_recorded && cb_target != nullptr;
+                    m_cutblack_prev_present = m_cutblack_presents;
+                };
+
                 if (m_scene_capture_tex.texture.Get() == nullptr) {
-                    m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr);
+                    if (cb_gsel) {
+                        auto full_copy_gsel = [&](d3d12::CommandContext& commands, ID3D12Resource* render_target) {
+                            if (render_target != nullptr) {
+                                commands.copy(backbuffer.Get(), render_target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                            }
+                            cb_after_copy(commands, render_target);
+                        };
+                        m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, nullptr, full_copy_gsel, std::nullopt, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr);
+                        cb_finish();
+                    } else {
+                        m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr);
+                    }
                 } else {
                     m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, nullptr, pre_render, std::nullopt, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr);
                 }
@@ -1035,6 +1165,7 @@ void D3D12Component::on_post_present(VR* vr) {
 }
 
 void D3D12Component::on_reset(VR* vr) {
+    cutblack_reset("on_reset");
     m_force_reset = true;
 
     auto runtime = vr->get_runtime();
@@ -1615,6 +1746,7 @@ std::optional<std::string> D3D12Component::OpenXR::create_swapchains() {
 
 void D3D12Component::OpenXR::destroy_swapchains() {
     std::scoped_lock _{this->mtx};
+    cutblack::state().swapchain_epoch.fetch_add(1);
 
     if (this->contexts.empty()) {
         return;
@@ -1814,4 +1946,115 @@ void D3D12Component::OpenXR::copy(
         }
     }
 }
+
+bool D3D12Component::cutblack_detect(ID3D12Device* device, ID3D12Resource* eye_tex, const cutblack_gpu::FrameParams& params, bool allow_hold, bool sync, int* sync_result) {
+    if (m_cutblack_failed || device == nullptr || eye_tex == nullptr) {
+        return false;
+    }
+
+    if (!m_cutblack_gsel.ready()) {
+        if (!m_cutblack_gsel.init(device)) {
+            m_cutblack_failed = true;
+            spdlog::error("[CutBlack] GPU hold init failed ({})", m_cutblack_gsel.last_error);
+            return false;
+        }
+    }
+
+    const auto slot = m_cutblack_next % (uint32_t)m_cutblack_ctx.size();
+    auto& ctx = m_cutblack_ctx[slot];
+
+    if (!ctx.ready() && !ctx.setup(L"UEVR cut-black GPU detect")) {
+        m_cutblack_failed = true;
+        return false;
+    }
+
+    ctx.wait(INFINITE);
+
+    std::scoped_lock _{ctx.mtx};
+
+    if (!m_cutblack_gsel.record_detect(ctx.cmd_list.Get(), eye_tex, D3D12_RESOURCE_STATE_RENDER_TARGET, params, allow_hold, slot, sync)) {
+        return false;
+    }
+
+    ctx.has_commands = true;
+    ctx.execute();
+    ++m_cutblack_next;
+
+    if (sync && sync_result != nullptr) {
+        auto& cb = cutblack::state();
+        uint64_t waited = 0;
+        *sync_result = m_cutblack_gsel.sync_hold(g_framework->get_d3d12_hook()->get_command_queue(), 80000, params.frame, &waited);
+        cb.gsel_sync_waits.fetch_add(1);
+        cb.gsel_sync_wait_us.fetch_add(waited);
+        if (*sync_result == 1) {
+            cb.gsel_sync_holds.fetch_add(1);
+        } else if (*sync_result < 0) {
+            cb.gsel_sync_unknown.fetch_add(1);
+        }
+    }
+
+    return true;
+}
+
+void D3D12Component::cutblack_drain() {
+    if (!m_cutblack_gsel.ready()) {
+        return;
+    }
+
+    auto& cb = cutblack::state();
+
+    m_cutblack_gsel.drain([&](const cutblack_gpu::Record& r) {
+        if (!r.valid) {
+            cb.gsel_bad.fetch_add(1);
+            return;
+        }
+
+        cb.gsel_records.fetch_add(1);
+        cb.gsel_src_black.fetch_add(r.src_black);
+        cb.gsel_holds.fetch_add(r.hold);
+        cb.gsel_capped.fetch_add(r.capped);
+        cb.gsel_sub_black.fetch_add(r.sub_black);
+        m_cutblack_hold_run = r.hold ? m_cutblack_hold_run + 1 : 0;
+        if (m_cutblack_hold_run > cb.gsel_max_run.load()) {
+            cb.gsel_max_run.store(m_cutblack_hold_run);
+        }
+
+        const bool consecutive = m_cutblack_have_last && r.frame == m_cutblack_last_frame + 1;
+        const int same = consecutive ? (r.sub_sum == m_cutblack_last_sum ? 1 : 0) : -1;
+
+        if (r.src_black || r.hold || r.sub_black) {
+            const auto gf = m_cutblack_f[r.frame % m_cutblack_f.size()];
+            spdlog::info("[CutBlack] f={} src_black={} src_max={} run={} hold={} capped={} sub_black={} same={} p={}",
+                gf, r.src_black, r.src_max8, r.run, r.hold, r.capped, r.sub_black, same, r.frame);
+        }
+
+        m_cutblack_last_sum = r.sub_sum;
+        m_cutblack_last_frame = r.frame;
+        m_cutblack_have_last = true;
+    });
+}
+
+void D3D12Component::cutblack_reset(const char* why) {
+    m_cutblack_epoch = cutblack::state().swapchain_epoch.load();
+    m_cutblack_prev = nullptr;
+    m_cutblack_was_on = false;
+
+    if (!m_cutblack_gsel.ready() && !m_cutblack_failed) {
+        return;
+    }
+
+    for (auto& ctx : m_cutblack_ctx) {
+        if (ctx.ready()) {
+            ctx.reset();
+        }
+    }
+
+    cutblack_drain();
+    m_cutblack_gsel.shutdown();
+    m_cutblack_failed = false;
+    m_cutblack_hold_run = 0;
+    m_cutblack_have_last = false;
+    spdlog::info("[CutBlack] reset why={}", why);
+}
+
 } // namespace vrmod

@@ -237,6 +237,7 @@ public:
     } end_frame_data{};
 
     static constexpr auto QUEUE_SIZE = 6;
+    int64_t cutblack_pose_frame{-1};
     std::array<PipelineState, QUEUE_SIZE> pipeline_states{};
 
     auto get_stage_view(uint32_t frame_count) {

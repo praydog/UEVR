@@ -17,6 +17,8 @@
 #include <../../directxtk12-src/Inc/SpriteBatch.h>
 #include <../../directxtk12-src/Inc/DescriptorHeap.h>
 
+#include "CutBlack.hpp"
+#include "CutBlackGpu.hpp"
 #include "d3d12/CommandContext.hpp"
 #include "d3d12/TextureContext.hpp"
 
@@ -217,6 +219,26 @@ private:
     uint32_t m_backbuffer_size[2]{};
 
     uint32_t m_last_rendered_frame{0};
+
+    uint64_t m_cutblack_presents{0};
+    cutblack_gpu::Gsel m_cutblack_gsel{};
+    std::array<d3d12::CommandContext, cutblack_gpu::Gsel::SRC_SLOTS> m_cutblack_ctx{};
+    uint32_t m_cutblack_next{0};
+    ID3D12Resource* m_cutblack_prev{nullptr};
+    uint32_t m_cutblack_epoch{0};
+    uint32_t m_cutblack_hold_run{0};
+    uint32_t m_cutblack_last_sum{0};
+    uint32_t m_cutblack_last_frame{0};
+    bool m_cutblack_have_last{false};
+    bool m_cutblack_failed{false};
+    bool m_cutblack_was_on{false};
+    uint64_t m_cutblack_prev_present{0};
+    std::array<uint32_t, 16> m_cutblack_f{};
+    int64_t m_cutblack_last_real_f{-1};
+    int m_cutblack_gate_last{-1};
+    bool cutblack_detect(ID3D12Device* device, ID3D12Resource* eye_tex, const cutblack_gpu::FrameParams& params, bool allow_hold, bool sync = false, int* sync_result = nullptr);
+    void cutblack_drain();
+    void cutblack_reset(const char* why);
     bool m_force_reset{true};
     bool m_last_afr_state{false};
     bool m_submitted_left_eye{false};

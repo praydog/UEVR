@@ -12,6 +12,9 @@
 
 #include <sdk/Globals.hpp>
 #include <sdk/CVar.hpp>
+#include <sdk/FProperty.hpp>
+#include <utility/String.hpp>
+#include "vr/CutBlack.hpp"
 #include <sdk/threading/GameThreadWorker.hpp>
 #include <sdk/UGameplayStatics.hpp>
 #include <sdk/APlayerController.hpp>
@@ -1511,10 +1514,78 @@ void VR::on_pre_calculate_stereo_view_offset(void* stereo_device, const int32_t 
 void VR::on_pre_viewport_client_draw(void* viewport_client, void* viewport, void* canvas){
     ZoneScopedN(__FUNCTION__);
 
+    if (cutblack::active() && cutblack::state().get_mode() != cutblack::Mode::Off) {
+        auto& cb = cutblack::state();
+        bool cut = false;
+
+        if (const auto engine = sdk::UEngine::get(); engine != nullptr) {
+            if (const auto world = engine->get_world(); world != nullptr) {
+                if (const auto controller = sdk::UGameplayStatics::get()->get_player_controller(world, 0); controller != nullptr) {
+                    const auto pcm_ptr = (sdk::UObject**)controller->get_property_data(L"PlayerCameraManager");
+                    const auto pcm = pcm_ptr != nullptr ? *pcm_ptr : nullptr;
+
+                    if (pcm != nullptr && pcm->get_class() != nullptr &&
+                        pcm->get_class()->find_property(L"bGameCameraCutThisFrame") != nullptr)
+                    {
+                        cut = pcm->get_bool_property(L"bGameCameraCutThisFrame");
+                        cutblack_update_gate(controller, pcm);
+                    }
+                }
+            }
+        }
+
+        cb.pending_cut.store(cut, std::memory_order_release);
+    }
+
     if (m_custom_z_near_enabled->value()) {
         SPDLOG_INFO_ONCE("Attempting to set custom z near");
         sdk::globals::get_near_clipping_plane() = m_custom_z_near->value();
     }
+}
+
+void VR::cutblack_update_gate(sdk::UObject* controller, sdk::UObject* pcm) {
+    auto& cb = cutblack::state();
+    static sdk::UClass* cached_class = nullptr;
+    static size_t vt_off = 0;
+
+    const auto klass = pcm->get_class();
+    if (klass != cached_class) {
+        cached_class = klass;
+        vt_off = 0;
+        if (const auto vt = klass->find_property(L"ViewTarget"); vt != nullptr) {
+            vt_off = (size_t)vt->get_offset();
+        }
+    }
+
+    bool gate_player = false;
+
+    if (vt_off != 0) {
+        const auto target = *(sdk::UObject**)((uintptr_t)pcm + vt_off);
+        sdk::UObject* pawn = nullptr;
+        if (controller != nullptr) {
+            if (const auto ap = (sdk::UObject**)controller->get_property_data(L"AcknowledgedPawn"); ap != nullptr && *ap != nullptr) {
+                pawn = *ap;
+            } else if (const auto p = (sdk::UObject**)controller->get_property_data(L"Pawn"); p != nullptr && *p != nullptr) {
+                pawn = *p;
+            }
+        }
+
+        if (target != nullptr) {
+            if (pawn != nullptr && target == pawn) {
+                gate_player = true;
+            } else if (!cutblack::player_prefix().empty()) {
+                const auto name = utility::narrow(target->get_full_name());
+                const auto& pref = cutblack::player_prefix();
+                gate_player = name.size() >= pref.size() && name.compare(0, pref.size(), pref) == 0;
+            }
+        }
+    }
+
+    const auto now = cutblack::now_us();
+    if (!gate_player) {
+        cb.gate_last_nonplayer_us.store(now, std::memory_order_release);
+    }
+    cb.gate_last_gt_us.store(now, std::memory_order_release);
 }
 
 void VR::update_hmd_state(bool from_view_extensions, uint32_t frame_count) {
