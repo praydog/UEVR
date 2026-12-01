@@ -83,12 +83,12 @@ FetchContent_MakeAvailable(kananlib)
 
 set(SAFETYHOOK_FETCH_ZYDIS ON)
 
-message(STATUS "Fetching safetyhook (b62c7356f3e364209a2ae14489550156d7b58b8b)...")
+message(STATUS "Fetching safetyhook (f44cc070a8340f2f26649553c49533475417304d)...")
 FetchContent_Declare(safetyhook
 	GIT_REPOSITORY
-		"https://github.com/praydog/safetyhook"
+		"https://github.com/cursey/safetyhook"
 	GIT_TAG
-		b62c7356f3e364209a2ae14489550156d7b58b8b
+		f44cc070a8340f2f26649553c49533475417304d
 )
 FetchContent_MakeAvailable(safetyhook)
 
