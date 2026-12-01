@@ -85,6 +85,8 @@ public:
         return m_inside_present;
     }
 
+    bool are_present_hooks_intact() const;
+
     bool is_proton_swapchain() const {
         return m_using_proton_swapchain;
     }
@@ -135,6 +137,9 @@ protected:
     OnResizeTargetFn m_on_resize_target{ nullptr };
     //OnCreateSwapChainFn m_on_create_swap_chain{ nullptr };
     
+    void** m_present_slot{nullptr};
+    void** m_present1_slot{nullptr};
+
     static HRESULT present_internal(IDXGISwapChain3* swap_chain, UINT sync_interval, UINT flags, DXGI_PRESENT_PARAMETERS* params, bool present1 = false);
 
     static HRESULT WINAPI present(IDXGISwapChain3* swap_chain, UINT sync_interval, UINT flags);

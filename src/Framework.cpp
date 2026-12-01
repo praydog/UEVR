@@ -31,6 +31,7 @@
 #include "LicenseStrings.hpp"
 #include "mods/FrameworkConfig.hpp"
 #include "Framework.hpp"
+#include "hooks/D3D12RehookGuard.hpp"
 
 namespace fs = std::filesystem;
 using namespace std::literals;
@@ -107,6 +108,31 @@ void Framework::hook_monitor() {
             }
 
             if (!m_has_last_chance && now - m_last_chance_time > std::chrono::seconds(1)) {
+                static const auto s_rehook_policy = []() {
+                    char value[32]{};
+                    const auto len = GetEnvironmentVariableA("UEVR_D3D12_REHOOK", value, sizeof(value));
+                    const auto policy = d3d12_rehook::parse_policy(len > 0 && len < sizeof(value) ? value : nullptr);
+                    spdlog::info("[D3D12-REHOOK] policy={}", d3d12_rehook::policy_name(policy));
+                    return policy;
+                }();
+
+                const bool present_hooks_intact = !m_is_d3d11 && d3d12 != nullptr && d3d12->are_present_hooks_intact();
+                static uint64_t s_rehook_skips = 0;
+
+                if (!m_is_d3d11 && !d3d12_rehook::should_rehook(s_rehook_policy, present_hooks_intact)) {
+                    ++s_rehook_skips;
+
+                    if (d3d12_rehook::should_log_skip(s_rehook_skips)) {
+                        spdlog::info("[D3D12-REHOOK] skip #{}: no Present for >5 s but D3D12 present hooks are intact", s_rehook_skips);
+                    }
+
+                    m_last_present_time = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    m_last_message_time = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    m_last_chance_time = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                    m_has_last_chance = true;
+                    return;
+                }
+
                 spdlog::info("Sending rehook request for D3D");
 
                 // hook_d3d12 always gets called first.

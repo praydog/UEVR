@@ -11,8 +11,71 @@
 #include "Framework.hpp"
 
 #include "D3D12Hook.hpp"
+#include "D3D12RehookGuard.hpp"
 
 static D3D12Hook* g_d3d12_hook = nullptr;
+
+namespace {
+bool safe_read_mem(uintptr_t addr, void* out, size_t size) {
+    while (size > 0) {
+        MEMORY_BASIC_INFORMATION mbi{};
+
+        if (addr == 0 || VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+            return false;
+        }
+
+        constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                                   PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+
+        if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 || (mbi.Protect & readable) == 0) {
+            return false;
+        }
+
+        const auto region_end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+
+        if (region_end <= addr) {
+            return false;
+        }
+
+        const auto chunk = (size_t)std::min<uintptr_t>((uintptr_t)size, region_end - addr);
+        memcpy(out, (const void*)addr, chunk);
+        out = (uint8_t*)out + chunk;
+        addr += chunk;
+        size -= chunk;
+    }
+
+    return true;
+}
+
+uintptr_t module_base_for(uintptr_t addr) {
+    HMODULE module{};
+
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)addr, &module)) {
+        return 0;
+    }
+
+    return (uintptr_t)module;
+}
+}
+
+bool D3D12Hook::are_present_hooks_intact() const {
+    if (!m_hooked || m_present_hook == nullptr || m_present1_hook == nullptr ||
+        m_present_slot == nullptr || m_present1_slot == nullptr) {
+        return false;
+    }
+
+    void* present_value{};
+    void* present1_value{};
+
+    if (!safe_read_mem((uintptr_t)m_present_slot, &present_value, sizeof(present_value)) ||
+        !safe_read_mem((uintptr_t)m_present1_slot, &present1_value, sizeof(present1_value))) {
+        return false;
+    }
+
+    return d3d12_rehook::hooks_intact(true, true, present_value, present1_value,
+                                      (const void*)&D3D12Hook::present, (const void*)&D3D12Hook::present1);
+}
 
 D3D12Hook::~D3D12Hook() {
     unhook();
@@ -225,7 +288,11 @@ bool D3D12Hook::hook() {
     }
 
     try {
-        const auto ti = utility::rtti::get_type_info(swap_chain1);
+        const auto ti = (const std::type_info*)d3d12_rehook::checked_type_descriptor((uintptr_t)swap_chain1, safe_read_mem, module_base_for);
+
+        if (ti == nullptr) {
+            spdlog::info("[D3D12-REHOOK] Swapchain has no MSVC RTTI; type-info probe skipped");
+        }
         const auto swapchain_classname = ti != nullptr && ti->name() != nullptr ? std::string_view{ti->name()} : "unknown";
         const auto raw_name = ti != nullptr && ti->raw_name() != nullptr ? std::string_view{ti->raw_name()} : "unknown";
 
@@ -343,11 +410,17 @@ bool D3D12Hook::hook() {
 
         auto& present_fn = (*(void***)target_swapchain)[8]; // Present
         auto& present1_fn = (*(void***)target_swapchain)[22]; // Present1
+        m_present_slot = nullptr;
+        m_present1_slot = nullptr;
         m_present_hook = std::make_unique<PointerHook>(&present_fn, (void*)&D3D12Hook::present);
         m_present1_hook = std::make_unique<PointerHook>(&present1_fn, (void*)&D3D12Hook::present1);
+        m_present_slot = &present_fn;
+        m_present1_slot = &present1_fn;
         m_hooked = true;
     } catch (const std::exception& e) {
         spdlog::error("Failed to initialize hooks: {}", e.what());
+        m_present_slot = nullptr;
+        m_present1_slot = nullptr;
         m_hooked = false;
     }
 
@@ -378,6 +451,8 @@ bool D3D12Hook::unhook() {
     m_present_hook.reset();
     m_present1_hook.reset();
     m_swapchain_hook.reset();
+    m_present_slot = nullptr;
+    m_present1_slot = nullptr;
 
     m_hooked = false;
     m_is_phase_1 = true;
