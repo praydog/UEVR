@@ -703,6 +703,19 @@ OpenXR::PipelineState OpenXR::get_submit_state() {
 
     this->has_render_frame_count = false;
 
+    if (this->cutblack_pose_frame >= 0) {
+        const auto& old = this->pipeline_states[(uint64_t)this->cutblack_pose_frame % QUEUE_SIZE];
+
+        if ((int64_t)old.frame_count == this->cutblack_pose_frame && !old.stage_views.empty()) {
+            last_submit_state.stage_views = old.stage_views;
+            last_submit_state.view_space_location = old.view_space_location;
+        } else {
+            spdlog::info("[CutBlack] pose slot {} stale (holds {}); using current pose", this->cutblack_pose_frame, old.frame_count);
+        }
+
+        this->cutblack_pose_frame = -1;
+    }
+
     /*if (get_frame_state(this->internal_render_frame_count-1).predictedDisplayTime > last_submit_state.frame_state.predictedDisplayTime) {
         spdlog::warn("[VR] Frame state is older than previous frame state!");
     }*/

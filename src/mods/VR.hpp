@@ -161,6 +161,7 @@ public:
     void on_pre_calculate_stereo_view_offset(void* stereo_device, const int32_t view_index, Rotator<float>* view_rotation, 
                                              const float world_to_meters, Vector3f* view_location, bool is_double) override;
     void on_pre_viewport_client_draw(void* viewport_client, void* viewport, void* canvas) override;
+    void cutblack_update_gate(sdk::UObject* controller, sdk::UObject* pcm);
 
     void update_hmd_state(bool from_view_extensions = false, uint32_t frame_count = 0);
     void update_action_states();
