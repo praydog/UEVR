@@ -170,7 +170,28 @@ public:
 
 public: 
     // OpenXR specific fields
-    double prediction_scale{0.0};
+    struct PipelineLatency {
+        bool init{false};
+        bool active{false};
+        bool pipeline{false};
+        uint32_t log_every{0};
+        double extra_ms{0.0};
+        double gpu_frames{1.0};
+        uint64_t wait_seq{0};
+        XrTime last_wait_pdt{0};
+        double step_ewma_ns{0.0};
+        double k_ewma{0.0};
+        bool k_init{false};
+        uint64_t ends{0};
+        uint64_t predicted{0};
+        bool locate_failed{false};
+        int64_t qpc_freq{0};
+    } pipeline_lat{};
+    void pipeline_lat_init();
+    XrTime pipeline_lat_pose_time(XrTime stock) const;
+    static int64_t lat_qpc() { LARGE_INTEGER q{}; QueryPerformanceCounter(&q); return q.QuadPart; }
+
+        double prediction_scale{0.0};
     bool session_ready{false};
     bool frame_began{false};
     bool profile_calls{false};
@@ -215,6 +236,10 @@ public:
         std::vector<XrView> stage_views{};
         uint32_t frame_count{0}; // Updated on game thread prior to rendering
         uint32_t prev_frame_count{0}; // Updated right after xrWaitFrame is called
+        int64_t loc_qpc{0};
+        XrTime loc_display{0};
+        XrTime loc_pdt{0};
+        uint64_t loc_wait_seq{0};
     };
     /*std::array<std::vector<XrView>, 3> stage_view_queue{};
     std::array<XrSpaceLocation, 3> view_space_location_queue{};
@@ -315,6 +340,7 @@ public:
     const ModToggle::Ptr ignore_vd_checks{ ModToggle::create("OpenXR_IgnoreVirtualDesktopChecks", false) };
     bool push_dummy_projection{ false };
     bool ever_submitted{false};
+    bool gpu_quiesced{false};
     
     Mod::ValueList options{
         *resolution_scale,

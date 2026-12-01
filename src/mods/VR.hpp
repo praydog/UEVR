@@ -689,7 +689,9 @@ private:
         std::scoped_lock _{m_openvr_mtx};
 
         if (m_is_d3d12) {
+            m_d3d12.openxr().quiesce_queue("reinit-pre-swapchains", 3000);
             m_d3d12.openxr().destroy_swapchains();
+            m_openxr->gpu_quiesced = m_d3d12.openxr().quiesce_queue("reinit-pre-session", 3000);
         } else {
             m_d3d11.openxr().destroy_swapchains();
         }

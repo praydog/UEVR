@@ -17,6 +17,7 @@
 
 #include "../../VR.hpp"
 #include "OpenXR.hpp"
+#include "../OpenXRTeardown.hpp"
 
 using namespace nlohmann;
 
@@ -116,8 +117,64 @@ void OpenXR::on_pre_render_game_thread(uint32_t frame_count) {
     this->pipeline_states[frame_count % OpenXR::QUEUE_SIZE].frame_count = frame_count;
 }
 
+void OpenXR::pipeline_lat_init() {
+    if (this->pipeline_lat.init) {
+        return;
+    }
+
+    this->pipeline_lat.init = true;
+
+    auto env = [](const char* name) -> std::string {
+        char buf[64]{};
+        const auto n = GetEnvironmentVariableA(name, buf, sizeof(buf));
+        return (n == 0 || n >= sizeof(buf)) ? std::string{} : std::string{buf, n};
+    };
+    auto num = [](const std::string& s, double def, double lo, double hi) {
+        if (s.empty()) {
+            return def;
+        }
+        char* end = nullptr;
+        const double v = std::strtod(s.c_str(), &end);
+        if (end == s.c_str() || !(v == v)) {
+            return def;
+        }
+        return v < lo ? lo : (v > hi ? hi : v);
+    };
+
+    const auto log = env("UEVR_LATLOG");
+    const auto predict = env("UEVR_POSE_PREDICT");
+    this->pipeline_lat.log_every = (uint32_t)num(log, 0.0, 0.0, 1000.0);
+    this->pipeline_lat.pipeline = predict == "pipeline";
+    this->pipeline_lat.extra_ms = num(env("UEVR_POSE_EXTRA_MS"), 0.0, -50.0, 100.0);
+    this->pipeline_lat.gpu_frames = num(env("UEVR_POSE_GPU_FRAMES"), 1.0, 0.0, 3.0);
+    this->pipeline_lat.active = this->pipeline_lat.log_every > 0 || this->pipeline_lat.pipeline;
+
+    LARGE_INTEGER f{};
+    QueryPerformanceFrequency(&f);
+    this->pipeline_lat.qpc_freq = f.QuadPart;
+
+    if (this->pipeline_lat.active || !predict.empty()) {
+        spdlog::info("[OpenXR-LAT] config log_every={} predict={} extra_ms={:.2f} gpu_frames={:.2f} qpc_freq={}",
+            this->pipeline_lat.log_every, this->pipeline_lat.pipeline ? "pipeline" : (predict.empty() ? "stock" : "stock(unrecognised)"),
+            this->pipeline_lat.extra_ms, this->pipeline_lat.gpu_frames, this->pipeline_lat.qpc_freq);
+    }
+}
+
+XrTime OpenXR::pipeline_lat_pose_time(XrTime stock) const {
+    const auto& a = this->pipeline_lat;
+
+    if (!a.pipeline || a.locate_failed || !a.k_init || a.last_wait_pdt <= 0 || a.step_ewma_ns < 5.0e6 || a.step_ewma_ns > 2.0e8) {
+        return stock;
+    }
+
+    double horizon = (a.k_ewma + a.gpu_frames) * a.step_ewma_ns + a.extra_ms * 1.0e6;
+    horizon = horizon < 0.0 ? 0.0 : (horizon > 4.0e8 ? 4.0e8 : horizon);
+    return a.last_wait_pdt + (XrTime)horizon;
+}
+
 VRRuntime::Error OpenXR::synchronize_frame(std::optional<uint32_t> frame_count) {
     std::scoped_lock _{sync_mtx};
+    pipeline_lat_init();
 
     // cant sync frame between begin and endframe
     if (!this->session_ready || this->frame_began) {
@@ -155,6 +212,23 @@ VRRuntime::Error OpenXR::synchronize_frame(std::optional<uint32_t> frame_count) 
         }
 
         this->frame_state = local_frame_state;
+
+        if (this->pipeline_lat.active) {
+            ++this->pipeline_lat.wait_seq;
+            const auto pdt = local_frame_state.predictedDisplayTime;
+
+            if (this->pipeline_lat.last_wait_pdt > 0 && pdt > this->pipeline_lat.last_wait_pdt) {
+                const double step = (double)(pdt - this->pipeline_lat.last_wait_pdt);
+
+                if (step < 2.0e8) {
+                    this->pipeline_lat.step_ewma_ns = this->pipeline_lat.step_ewma_ns > 0.0 ? 0.9 * this->pipeline_lat.step_ewma_ns + 0.1 * step : step;
+                }
+            }
+
+            if (pdt > 0) {
+                this->pipeline_lat.last_wait_pdt = pdt;
+            }
+        }
 
         // Initialize all the existing frame states if they aren't already so we don't get some random error when calling xrEndFrame
         for (auto& pipeline_state : this->pipeline_states) {
@@ -258,14 +332,36 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
         pipeline_state.frame_state = this->frame_state;
     }
 
-    const auto display_time = pipeline_state.frame_state.predictedDisplayTime + (XrDuration)(pipeline_state.frame_state.predictedDisplayPeriod * this->prediction_scale);
+    const auto stock_display_time = pipeline_state.frame_state.predictedDisplayTime + (XrDuration)(pipeline_state.frame_state.predictedDisplayPeriod * this->prediction_scale);
+    auto display_time = this->pipeline_lat.active ? pipeline_lat_pose_time(stock_display_time) : stock_display_time;
 
     XrViewLocateInfo view_locate_info{XR_TYPE_VIEW_LOCATE_INFO};
     view_locate_info.viewConfigurationType = this->view_config;
     view_locate_info.displayTime = display_time;
     view_locate_info.space = this->view_space;
 
+    const auto loc_qpc = this->pipeline_lat.active ? lat_qpc() : 0;
     auto result = xrLocateViews(this->session, &view_locate_info, &this->view_state, (uint32_t)this->views.size(), &view_count, this->views.data());
+
+    if (result != XR_SUCCESS && display_time != stock_display_time) {
+        spdlog::error("[OpenXR-LAT] xrLocateViews at pipeline time failed: {} (time {} stock {}); falling back to stock",
+            this->get_result_string(result), display_time, stock_display_time);
+        this->pipeline_lat.locate_failed = true;
+        display_time = stock_display_time;
+        view_locate_info.displayTime = display_time;
+        result = xrLocateViews(this->session, &view_locate_info, &this->view_state, (uint32_t)this->views.size(), &view_count, this->views.data());
+    }
+
+    if (this->pipeline_lat.active) {
+        pipeline_state.loc_qpc = loc_qpc;
+        pipeline_state.loc_display = display_time;
+        pipeline_state.loc_pdt = this->pipeline_lat.last_wait_pdt;
+        pipeline_state.loc_wait_seq = this->pipeline_lat.wait_seq;
+
+        if (display_time != stock_display_time) {
+            ++this->pipeline_lat.predicted;
+        }
+    }
 
     if (result != XR_SUCCESS) {
         spdlog::error("[VR] xrLocateViews for view space failed: {}", this->get_result_string(result));
@@ -669,16 +765,36 @@ void OpenXR::destroy() {
 
     std::scoped_lock _{sync_mtx};
 
+    if (g_process_detaching.load() && !this->gpu_quiesced) {
+        this->session = nullptr;
+        this->session_ready = false;
+        this->system = XR_NULL_SYSTEM_ID;
+        this->frame_synced = false;
+        this->frame_began = false;
+        return;
+    }
+
+    const bool detaching = g_process_detaching.load();
+
     if (this->session != nullptr) {
         if (this->session_ready) {
-            xrEndSession(this->session);
+            const auto r = xrEndSession(this->session);
+            if (!detaching) {
+                spdlog::info("[OpenXR] xrEndSession -> {}", this->get_result_string(r));
+            }
         }
 
-        xrDestroySession(this->session);
+        const auto r = xrDestroySession(this->session);
+        if (!detaching) {
+            spdlog::info("[OpenXR] xrDestroySession -> {}", this->get_result_string(r));
+        }
     }
 
     if (this->instance != nullptr && this->ever_submitted) {
-        xrDestroyInstance(this->instance);
+        const auto r = xrDestroyInstance(this->instance);
+        if (!detaching) {
+            spdlog::info("[OpenXR] xrDestroyInstance -> {}", this->get_result_string(r));
+        }
         this->instance = nullptr;
     }
 
@@ -699,6 +815,7 @@ OpenXR::PipelineState OpenXR::get_submit_state() {
         last_submit_state.view_space_location = this->view_space_location;
         last_submit_state.frame_state = this->frame_state;
         last_submit_state.frame_count = this->internal_frame_count;
+        last_submit_state.loc_wait_seq = 0;
     }
 
     this->has_render_frame_count = false;
@@ -1894,9 +2011,36 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
     //spdlog::info("[VR] Ending frame, {} layers", frame_end_info.layerCount);
     //spdlog::info("[VR] Ending frame, layer ptr: {:x}", (uintptr_t)frame_end_info.layers);
 
+    const auto in_qpc = this->pipeline_lat.active ? lat_qpc() : 0;
     this->begin_profile();
     auto result = xrEndFrame(this->session, &frame_end_info);
     this->end_profile("xrEndFrame");
+
+    if (this->pipeline_lat.active) {
+        const auto out_qpc = lat_qpc();
+        auto& a = this->pipeline_lat;
+        ++a.ends;
+        int64_t k = -1;
+
+        {
+            std::scoped_lock __{this->sync_assignment_mtx};
+
+            if (submit_state.loc_wait_seq > 0 && a.wait_seq >= submit_state.loc_wait_seq) {
+                k = (int64_t)(a.wait_seq - submit_state.loc_wait_seq);
+
+                if (k <= 8) {
+                    a.k_ewma = a.k_init ? 0.9 * a.k_ewma + 0.1 * (double)k : (double)k;
+                    a.k_init = true;
+                }
+            }
+        }
+
+        if (a.log_every > 0 && a.ends % a.log_every == 0) {
+            spdlog::info("[OpenXR-LAT] end={} slot={} k={} kE={:.3f} stepE_ms={:.3f} loc_qpc={} in_qpc={} out_qpc={} loc_D={} loc_pdt={} end_D={} pred={} r={}",
+                a.ends, submit_state.frame_count, k, a.k_ewma, a.step_ewma_ns / 1.0e6, submit_state.loc_qpc, in_qpc, out_qpc,
+                submit_state.loc_display, submit_state.loc_pdt, frame_end_info.displayTime, a.predicted, (int)result);
+        }
+    }
     
     if (result != XR_SUCCESS) {
         spdlog::error("[VR] xrEndFrame failed: {}", this->get_result_string(result));

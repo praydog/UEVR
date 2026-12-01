@@ -185,6 +185,8 @@ private:
             }
         }
 
+        bool quiesce_queue(const char* why, uint32_t timeout_ms);
+
         bool ever_acquired(uint32_t swapchain_idx) {
             std::scoped_lock _{this->mtx};
 

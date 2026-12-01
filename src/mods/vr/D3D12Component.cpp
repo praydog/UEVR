@@ -1,4 +1,6 @@
 #include <d3dcompiler.h>
+#include <algorithm>
+#include <chrono>
 
 #include <openvr.h>
 #include <utility/String.hpp>
@@ -24,6 +26,14 @@ constexpr auto ENGINE_SRC_DEPTH = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOUR
 constexpr auto ENGINE_SRC_COLOR = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
 namespace vrmod {
+namespace {
+bool env_flag_enabled(const char* name) {
+    char buf[16]{};
+    const auto n = GetEnvironmentVariableA(name, buf, sizeof(buf));
+    return n == 1 && buf[0] == '1';
+}
+}
+
 vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     if (m_force_reset || m_last_afr_state != vr->is_using_afr()) {
         if (!setup()) {
@@ -550,7 +560,50 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 }
             } else {
                 // Copy over the entire double wide instead
-                if (m_scene_capture_tex.texture.Get() == nullptr) {
+                static const bool eyecopy_crop = env_flag_enabled("UEVR_EYECOPY_CROP");
+
+                if (m_scene_capture_tex.texture.Get() == nullptr && eyecopy_crop) {
+                    auto crop_copy = [&](d3d12::CommandContext& commands, ID3D12Resource* render_target) {
+                        if (render_target == nullptr) {
+                            return;
+                        }
+                        const auto desc = render_target->GetDesc();
+                        const int full_w = (int)desc.Width;
+                        const int full_h = (int)desc.Height;
+                        const int half_w = full_w / 2;
+                        static uint32_t logged = 0;
+
+                        for (int i = 0; i < 2; ++i) {
+                            const auto& vb = runtime->view_bounds[i];
+                            int x0 = (i == 0 ? 0 : half_w) + (int)(vb[0] * half_w);
+                            int x1 = (i == 0 ? 0 : half_w) + (int)(vb[1] * half_w);
+                            int y0 = (int)(vb[2] * full_h);
+                            int y1 = (int)(vb[3] * full_h);
+                            const int lo = i == 0 ? 0 : half_w;
+                            const int hi = i == 0 ? half_w : full_w;
+
+                            if (x1 <= x0 || y1 <= y0) {
+                                x0 = lo; x1 = hi; y0 = 0; y1 = full_h;
+                            } else {
+                                x0 = std::clamp(x0 - 2, lo, hi);
+                                x1 = std::clamp(x1 + 2, lo, hi);
+                                y0 = std::clamp(y0 - 2, 0, full_h);
+                                y1 = std::clamp(y1 + 2, 0, full_h);
+                            }
+
+                            D3D12_BOX box{(UINT)x0, (UINT)y0, 0, (UINT)x1, (UINT)y1, 1};
+                            commands.copy_region(backbuffer.Get(), render_target, &box, (UINT)x0, (UINT)y0, 0,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+                            if (logged < 4) {
+                                ++logged;
+                                spdlog::info("[OpenXR] crop eye={} box=({},{})-({},{}) of {}x{}", i, x0, y0, x1, y1, full_w, full_h);
+                            }
+                        }
+                    };
+
+                    m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, nullptr, crop_copy, std::nullopt, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr);
+                } else if (m_scene_capture_tex.texture.Get() == nullptr) {
                     m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, backbuffer.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr);
                 } else {
                     m_openxr.copy((uint32_t)runtimes::OpenXR::SwapchainIndex::DOUBLE_WIDE, nullptr, pre_render, std::nullopt, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr);
@@ -772,6 +825,11 @@ void D3D12Component::draw_spectator_view(ID3D12GraphicsCommandList* command_list
     const auto& vr = VR::get();
 
     if (!vr->is_hmd_active() || !vr->m_desktop_fix->value()) {
+        return;
+    }
+
+    static const bool disable_mirror = env_flag_enabled("UEVR_DISABLE_MIRROR");
+    if (disable_mirror) {
         return;
     }
 
@@ -1611,6 +1669,66 @@ std::optional<std::string> D3D12Component::OpenXR::create_swapchains() {
     this->last_resolution = {vr->get_hmd_width(), vr->get_hmd_height()};
 
     return std::nullopt;
+}
+
+bool D3D12Component::OpenXR::quiesce_queue(const char* why, uint32_t timeout_ms) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsed_ms = [&]() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+
+    auto& hook = g_framework->get_d3d12_hook();
+    if (hook == nullptr) {
+        spdlog::error("[OpenXR] quiesce why={} ok=0 reason=no-d3d12-hook", why);
+        return false;
+    }
+
+    auto device = hook->get_device();
+    auto queue = hook->get_command_queue();
+
+    if (device == nullptr || queue == nullptr) {
+        spdlog::error("[OpenXR] quiesce why={} ok=0 reason=no-device-or-queue", why);
+        return false;
+    }
+
+    ComPtr<ID3D12Fence> fence{};
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) || fence == nullptr) {
+        spdlog::error("[OpenXR] quiesce why={} ok=0 reason=create-fence-failed", why);
+        return false;
+    }
+
+    HANDLE ev = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    if (ev == nullptr) {
+        spdlog::error("[OpenXR] quiesce why={} ok=0 reason=create-event-failed", why);
+        return false;
+    }
+
+    bool ok = false;
+    const char* reason = "ok";
+    const auto hr = queue->Signal(fence.Get(), 1);
+
+    if (FAILED(hr)) {
+        reason = "signal-failed";
+    } else if (fence->GetCompletedValue() == UINT64_MAX) {
+        reason = "device-removed";
+    } else if (fence->GetCompletedValue() >= 1) {
+        ok = true;
+    } else if (FAILED(fence->SetEventOnCompletion(1, ev))) {
+        reason = "set-event-failed";
+    } else if (WaitForSingleObject(ev, timeout_ms) != WAIT_OBJECT_0) {
+        reason = "timeout";
+    } else {
+        const auto v = fence->GetCompletedValue();
+        ok = v >= 1 && v != UINT64_MAX;
+        reason = ok ? "ok" : "device-removed";
+    }
+
+    CloseHandle(ev);
+
+    spdlog::info("[OpenXR] quiesce why={} ok={} reason={} ms={:.3f} timeout_ms={} hr={:x}",
+        why, ok ? 1 : 0, reason, elapsed_ms(), timeout_ms, (uint32_t)hr);
+
+    return ok;
 }
 
 void D3D12Component::OpenXR::destroy_swapchains() {
